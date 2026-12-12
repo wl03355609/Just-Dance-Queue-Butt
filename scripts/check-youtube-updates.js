@@ -68,15 +68,38 @@ function isRelevant(title) {
   return isSongDrop || isSeason;
 }
 
-async function fetchFeed(url) {
-  const response = await fetch(url, {
-    headers: { "User-Agent": "just-dance-butt/youtube-watch" },
-    signal: AbortSignal.timeout(15000)
-  });
-  if (!response.ok) {
-    throw new Error(`YouTube RSS fetch failed: ${response.status} ${response.statusText}`);
+// YouTube's RSS endpoint sometimes answers 503 for a minute or two, so a
+// temporary error (5xx, 429, a timeout or a dropped connection) is retried a
+// few times before the run gives up.
+const RETRY_DELAYS_MS = [5000, 15000, 30000];
+
+async function fetchFeed(url, { delays = RETRY_DELAYS_MS, fetchImpl = fetch, wait = sleep } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    let error;
+    try {
+      const response = await fetchImpl(url, {
+        headers: { "User-Agent": "just-dance-butt/youtube-watch" },
+        signal: AbortSignal.timeout(15000)
+      });
+      if (response.ok) {
+        return response.text();
+      }
+      error = new Error(`YouTube RSS fetch failed: ${response.status} ${response.statusText}`);
+      error.retryable = response.status >= 500 || response.status === 429;
+    } catch (fetchError) {
+      error = fetchError;
+      error.retryable = true;
+    }
+    if (!error.retryable || attempt >= delays.length) {
+      throw error;
+    }
+    console.error(`${error.message}; retrying in ${delays[attempt] / 1000}s (${attempt + 1}/${delays.length})`);
+    await wait(delays[attempt]);
   }
-  return response.text();
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function parseFeed(xml) {
@@ -141,7 +164,11 @@ function buildSummary(entries) {
   return lines.join("\n");
 }
 
-main().catch((error) => {
-  console.error("YouTube check failed:", error.message);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error("YouTube check failed:", error.message);
+    process.exit(1);
+  });
+}
+
+module.exports = { fetchFeed };
